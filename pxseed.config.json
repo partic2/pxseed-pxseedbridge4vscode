@@ -1,0 +1,1 @@
+{"name":"partic2/pxseedbridge4vscode","loaders":[{"name":"copyFiles","include":["assets/**/*"]},{"name":"typescript"}],"description":"","extra":{"partic2/packageManager/registry":{"dependencies":[],"repositories":{"partic2":["https://gitee.com/partic/pxseed-${subname}.git","https://github.com/partic2/pxseed-${subname}.git"]}}}}

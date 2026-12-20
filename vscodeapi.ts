@@ -5,7 +5,7 @@ import { ArrayWrap2, future, Task } from "partic2/jsutils1/base";
 import {mkdir, readFile, realpath, writeFile} from 'fs/promises'
 import {homedir} from 'os'
 import {dirname} from 'path'
-import type { ViewColumn, WebviewOptions, WebviewPanel, WebviewPanelOptions } from "vscode";
+import type { DecorationOptions, DecorationRenderOptions, TextEditor, TextEditorDecorationType, ViewColumn, WebviewOptions, WebviewPanel, WebviewPanelOptions } from "vscode";
 import { RpcSerializeMagicMark } from "partic2/pxprpcClient/registry";
 
 import {onCustomCommand, vscode} from 'partic2/pxseedbridge4vscode/extensionEntry';
@@ -217,7 +217,15 @@ export async function webviewSetHtml(webview:RemoteWebview,html:string){
 }
 
 export async function saveAll(){
-    vscode.workspace.saveAll(false);
+    return await vscode.workspace.saveAll(false);
+}
+
+export async function showInformationMessage(message:string){
+    return await vscode.window.showInformationMessage(message);
+}
+
+export async function showErrorMessage(message:string){
+    return await vscode.window.showErrorMessage(message);
 }
 
 export async function getEditingFile(){
@@ -225,6 +233,7 @@ export async function getEditingFile(){
     if(activeEditor!=null){
         return {
             fileName:activeEditor.document.fileName,
+            text:activeEditor.document.getText(),
             select:{
                 start:{line:activeEditor.selection.start.line,character:activeEditor.selection.start.character},
                 end:{line:activeEditor.selection.end.line,character:activeEditor.selection.end.character}
@@ -235,20 +244,188 @@ export async function getEditingFile(){
     }
 }
 
-let eventHandlers=new Array<future<[string,any]>>();
+export type InlineDecorationKind='running'|'output'|'error';
 
-export async function waitEvent(){
+interface InlineDecorationEntry{
+    startLine:number,
+    startCharacter:number,
+    endLine:number,
+    text:string,
+    kind:InlineDecorationKind
+}
+
+const inlineDecorationTypes=new Map<InlineDecorationKind,TextEditorDecorationType>();
+const inlineDecorationEntries=new Map<string,InlineDecorationEntry>();
+
+function getInlineDecorationType(kind:InlineDecorationKind){
+    let existing=inlineDecorationTypes.get(kind);
+    if(existing!=null)return existing;
+    let options:DecorationRenderOptions={
+        rangeBehavior:vscode.DecorationRangeBehavior.ClosedClosed
+    };
+    if(kind==='running'){
+        options.backgroundColor='rgba(128,128,128,0.08)';
+    }else if(kind==='output'){
+        options.backgroundColor='rgba(0,160,80,0.06)';
+    }else{
+        options.backgroundColor='rgba(220,50,50,0.08)';
+    }
+    let created=vscode.window.createTextEditorDecorationType(options);
+    inlineDecorationTypes.set(kind,created);
+    return created;
+}
+
+function getInlineDecorationTextColor(kind:InlineDecorationKind){
+    if(kind==='error')return new vscode.ThemeColor('errorForeground');
+    if(kind==='output')return new vscode.ThemeColor('terminal.ansiGreen');
+    return new vscode.ThemeColor('editorCodeLens.foreground');
+}
+
+function buildInlineDecorationOption(editor:TextEditor,entry:InlineDecorationEntry):DecorationOptions{
+    let doc=editor.document;
+    let lastLine=Math.max(0,doc.lineCount-1);
+    let startLine=Math.min(Math.max(0,entry.startLine),lastLine);
+    let endLine=Math.min(Math.max(startLine,entry.endLine),lastLine);
+    let startChar=Math.min(Math.max(0,entry.startCharacter),doc.lineAt(startLine).text.length);
+    let endChar=doc.lineAt(endLine).text.length;
+    //Decoration range must not be empty.
+    if(startLine===endLine && startChar>=endChar && endChar>0){
+        startChar=endChar-1;
+    }
+    let range=new vscode.Range(startLine,startChar,endLine,endChar);
+    return {
+        range,
+        hoverMessage:entry.text,
+        renderOptions:{
+            after:{
+                contentText:entry.text,
+                color:getInlineDecorationTextColor(entry.kind),
+                fontStyle:'italic',
+                margin:'0 0 0 1.5em'
+            }
+        }
+    };
+}
+
+function applyInlineDecorations(editor:TextEditor){
+    let entry=inlineDecorationEntries.get(editor.document.fileName);
+    for(let kind of ['running','output','error'] as InlineDecorationKind[]){
+        let type=getInlineDecorationType(kind);
+        let options:DecorationOptions[]=[];
+        if(entry!=null && entry.kind===kind){
+            options.push(buildInlineDecorationOption(editor,entry));
+        }
+        editor.setDecorations(type,options);
+    }
+}
+
+function applyInlineDecorationsToFile(fileName:string){
+    for(let editor of vscode.window.visibleTextEditors){
+        if(editor.document.fileName===fileName){
+            applyInlineDecorations(editor);
+        }
+    }
+}
+
+export interface InlineDecorationArgs{
+    fileName:string,
+    startLine:number,
+    startCharacter?:number,
+    endLine:number,
+    text:string,
+    kind?:InlineDecorationKind
+}
+
+export async function setInlineDecoration(args:InlineDecorationArgs){
+    let kind=args.kind??'output';
+    inlineDecorationEntries.set(args.fileName,{
+        startLine:args.startLine,
+        startCharacter:args.startCharacter??0,
+        endLine:args.endLine,
+        text:args.text,
+        kind
+    });
+    applyInlineDecorationsToFile(args.fileName);
+    return true;
+}
+
+export async function clearInlineDecorations(args?:{fileName?:string}){
+    if(args?.fileName!=undefined){
+        inlineDecorationEntries.delete(args.fileName);
+        applyInlineDecorationsToFile(args.fileName);
+    }else{
+        inlineDecorationEntries.clear();
+        for(let editor of vscode.window.visibleTextEditors){
+            applyInlineDecorations(editor);
+        }
+    }
+    return true;
+}
+
+vscode.window.onDidChangeVisibleTextEditors((editors)=>{
+    for(let editor of editors){
+        if(inlineDecorationEntries.has(editor.document.fileName)){
+            applyInlineDecorations(editor);
+        }
+    }
+});
+
+vscode.workspace.onDidCloseTextDocument((doc)=>{
+    inlineDecorationEntries.delete(doc.fileName);
+});
+
+interface EventWaiter{
+    fut:future<[string,any]>,
+    filter?:string
+}
+let eventHandlers=new Array<EventWaiter>();
+
+export async function waitEvent():Promise<{type:string,data:any}>;
+export async function waitEvent(filter:'keyboardShortcut'):Promise<{type:string,data:any}|null>;
+export async function waitEvent(filter?:string):Promise<{type:string,data:any}|null>{
     let fut=new future<[string,any]>();
-    eventHandlers.push(fut);
-    let [type,data]=await fut.get();
-    return {type,data};
+    let waiter:EventWaiter={fut,filter};
+    eventHandlers.push(waiter);
+    if(filter==null){
+        let [type,data]=await fut.get();
+        return {type,data};
+    }
+    let timeoutId:any=null;
+    let timeoutPromise=new Promise<'timeout'>((resolve)=>{
+        timeoutId=setTimeout(()=>resolve('timeout'),15000);
+    });
+    let result=await Promise.race([fut.get(),timeoutPromise]);
+    if(result==='timeout'){
+        //Drop stale waiters (e.g. from a closed webview page) so shortcuts aren't lost.
+        let idx=eventHandlers.indexOf(waiter);
+        if(idx>=0)eventHandlers.splice(idx,1);
+        return null;
+    }
+    if(timeoutId!=null)clearTimeout(timeoutId);
+    return {type:result[0],data:result[1]};
 }
 
 export function postEvent(type:string,data:any){
-    for(let t1 of eventHandlers){
-        t1.setResult([type,data])
+    if(type==='keyboardShortcut'){
+        //Prefer consumers that explicitly wait for shortcuts, so the inline run page
+        //and the notebook page don't handle the same shortcut at the same time.
+        let idx=eventHandlers.findIndex(w=>w.filter==='keyboardShortcut');
+        if(idx<0 && eventHandlers.length>0)idx=eventHandlers.length-1;
+        if(idx>=0){
+            let waiter=eventHandlers.splice(idx,1)[0];
+            waiter.fut.setResult([type,data]);
+            return;
+        }
     }
-    eventHandlers.splice(0,eventHandlers.length);
+    let remaining:EventWaiter[]=[];
+    for(let waiter of eventHandlers){
+        if(waiter.filter==null || waiter.filter===type){
+            waiter.fut.setResult([type,data]);
+        }else{
+            remaining.push(waiter);
+        }
+    }
+    eventHandlers=remaining;
 }
 
 

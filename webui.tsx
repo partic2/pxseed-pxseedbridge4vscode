@@ -11,8 +11,13 @@ const __name__=requirejs.getLocalRequireModule(require);
 
 async function openNotebookWebuiInVscode(){
     let vscodeapi=await importRemoteModule(vscodeExtensionRpc,'partic2/pxseedbridge4vscode/vscodeapi') as typeof import('./vscodeapi');
-    let url1=BuildUrlFromJsEntryModule('partic2/pxseedbridge4vscode/pxseednotebook');
+    let url1=BuildUrlFromJsEntryModule('pxseedServer2023/webentry','__redirectjsentry=partic2%2fpxseedbridge4vscode%2fpxseednotebook');
     await vscodeapi.openSimpleWebview(globalThis.window.location.origin+url1,'Notebook');
+}
+
+async function openInlineRunInVscode(){
+    let {enableInlineRun}=await import('partic2/pxseedbridge4vscode/inlineRun');
+    await enableInlineRun();
 }
 
 async function openNotebookWebuiInBrowser(){
@@ -29,6 +34,9 @@ export function main(args:string){
         </a></div>
         <div><a href="javascript:;" onClick={openNotebookWebuiInBrowser}>
             Open Notebook Webui in Browser
+        </a></div>
+        <div><a href="javascript:;" onClick={openInlineRunInVscode}>
+            Open Inline Run in VSCode (Ctrl+Enter)
         </a></div>
         </div>);
     }

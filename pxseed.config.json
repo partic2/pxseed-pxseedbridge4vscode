@@ -20,7 +20,7 @@
             "^data/"
         ]
     },
-    "description": "",
+    "description": "Bridge between pxseed and VS Code, providing TypeScript transpilation and webview integration.",
     "extra": {
         "partic2/packageManager/registry": {
             "dependencies": [],
@@ -29,6 +29,10 @@
                     "https://gitee.com/partic/pxseed-${subname}.git",
                     "https://github.com/partic2/pxseed-${subname}.git"
                 ]
+            },
+            "webui": {
+                "entry": "./webui",
+                "label": "pxseedbridge4vscode"
             }
         }
     }

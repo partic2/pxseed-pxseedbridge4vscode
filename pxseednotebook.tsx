@@ -15,13 +15,14 @@ import { setBaseWindowView } from 'partic2/pComponentUi/workspace'
 import { buildTjs } from 'partic2/tjshelper/tjsbuilder'
 import { prompt } from 'partic2/pComponentUi/window'
 import { SimpleReactForm1 } from 'partic2/pComponentUi/input'
-import { Singleton } from 'partic2/CodeRunner/jsutils2'
+import { setupAsyncHook, Singleton } from 'partic2/CodeRunner/jsutils2'
 
 import {vscodeExtensionRpc} from 'partic2/pxseedbridge4vscode/utils'
 
 
 const __name__=requirejs.getLocalRequireModule(require);
 
+setupAsyncHook();
 
 let {RunCodeReplView}=notebooki;
 
@@ -32,7 +33,7 @@ interface persistentConfig{
 }
 
 let vscodeapiFuture=new Singleton(async ()=>{
-    return await importRemoteModule(vscodeExtensionRpc,'partic2/vscodeTool1/vscodeapi') as typeof import('./vscodeapi')
+    return await importRemoteModule(vscodeExtensionRpc,'partic2/pxseedbridge4vscode/vscodeapi') as typeof import('partic2/pxseedbridge4vscode/vscodeapi')
 });
 
 let packageMiscFuture=new Singleton(async ()=>{
@@ -40,7 +41,7 @@ let packageMiscFuture=new Singleton(async ()=>{
 });
 
 let workerSideFuture=new Singleton(async ()=>{
-    return await importRemoteModule(ServerHostWorker1Rpc,'partic2/vscodeTool1/workerSide') as typeof import('./workerSide');
+    return await importRemoteModule(ServerHostWorker1Rpc,'partic2/pxseedbridge4vscode/workerSide') as typeof import('partic2/pxseedbridge4vscode/workerSide');
 })
 
 class MainRunTsModView extends React.Component<{},{

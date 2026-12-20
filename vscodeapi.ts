@@ -191,11 +191,12 @@ export class RemoteWebview{
 }
 
 export async function openSimpleWebview(url:string,title:string){
-    let panel=vscode.window.createWebviewPanel('pxseedbridge4vscode-simplewebview',title,vscode.ViewColumn.Beside,{enableScripts:true})
+    vscode.window.createTextEditorDecorationType
+    let panel=vscode.window.createWebviewPanel('pxseedbridge4vscode-simplewebview',title,vscode.ViewColumn.Beside,
+        {enableScripts:true,retainContextWhenHidden:true})
     panel.webview.html=`
     <!DOCTYPE html>
         <head>
-            <meta charset="UTF-8">
             <meta name="viewport" content="width=device-width, initial-scale=1.0">
         </head>
         <body style="margin:0px;padding:0px;overflow-y:hidden">
@@ -206,6 +207,8 @@ export async function openSimpleWebview(url:string,title:string){
     r.panel=panel;
     return r;
 }
+
+
 
 export async function webviewSetHtml(webview:RemoteWebview,html:string){
     if(webview.panel){

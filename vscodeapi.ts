@@ -5,7 +5,7 @@ import { ArrayWrap2, future, Task } from "partic2/jsutils1/base";
 import {mkdir, readFile, realpath, writeFile} from 'fs/promises'
 import {homedir} from 'os'
 import {dirname} from 'path'
-import type { DecorationOptions, DecorationRenderOptions, TextEditor, TextEditorDecorationType, ViewColumn, WebviewOptions, WebviewPanel, WebviewPanelOptions } from "vscode";
+import type { DecorationOptions, DecorationRenderOptions, TextDocument, TextEditor, TextEditorDecorationType, ViewColumn, WebviewOptions, WebviewPanel, WebviewPanelOptions } from "vscode";
 import { RpcSerializeMagicMark } from "partic2/pxprpcClient/registry";
 
 import {onCustomCommand, vscode} from 'partic2/pxseedbridge4vscode/extensionEntry';
@@ -190,19 +190,23 @@ export class RemoteWebview{
     panel?:WebviewPanel
 }
 
-export async function openSimpleWebview(url:string,title:string){
-    vscode.window.createTextEditorDecorationType
-    let panel=vscode.window.createWebviewPanel('pxseedbridge4vscode-simplewebview',title,vscode.ViewColumn.Beside,
-        {enableScripts:true,retainContextWhenHidden:true})
-    panel.webview.html=`
+function buildSimpleWebviewHtml(url:string){
+    let escapedUrl=url.replace(/&/g,'&amp;').replace(/"/g,'&quot;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+    return `
     <!DOCTYPE html>
         <head>
             <meta name="viewport" content="width=device-width, initial-scale=1.0">
         </head>
         <body style="margin:0px;padding:0px;overflow-y:hidden">
-            <iframe src="${url}" frameborder="0" style="border:0px;width:100vw;height:100vh;margin:0px"></iframe>
+            <iframe src="${escapedUrl}" frameborder="0" style="border:0px;width:100vw;height:100vh;margin:0px"></iframe>
         </body>
-        </html>`
+        </html>`;
+}
+
+export async function openSimpleWebview(url:string,title:string){
+    let panel=vscode.window.createWebviewPanel('pxseedbridge4vscode-simplewebview',title,vscode.ViewColumn.Beside,
+        {enableScripts:true,retainContextWhenHidden:true})
+    panel.webview.html=buildSimpleWebviewHtml(url);
     let r=new RemoteWebview();
     r.panel=panel;
     return r;
@@ -220,12 +224,16 @@ export async function saveAll(){
     return await vscode.workspace.saveAll(false);
 }
 
+export async function ping(){
+    return true;
+}
+
 export async function showInformationMessage(message:string){
-    return await vscode.window.showInformationMessage(message);
+    vscode.window.showInformationMessage(message);
 }
 
 export async function showErrorMessage(message:string){
-    return await vscode.window.showErrorMessage(message);
+    vscode.window.showErrorMessage(message);
 }
 
 export async function getEditingFile(){
@@ -246,16 +254,143 @@ export async function getEditingFile(){
 
 export type InlineDecorationKind='running'|'output'|'error';
 
+interface InlineViewObject{
+    viewerUrl:string
+}
+
 interface InlineDecorationEntry{
     startLine:number,
     startCharacter:number,
     endLine:number,
     text:string,
-    kind:InlineDecorationKind
+    id:string,
+    kind:InlineDecorationKind,
+    viewObject?:InlineViewObject,
+    consoleOutput?:string
 }
 
+const viewObjectCommand='pxseedbridge4vscode.inlineRun.viewObject';
+const viewConsoleOutputCommand='pxseedbridge4vscode.inlineRun.viewConsoleOutput';
+const clearDecorationCommand='pxseedbridge4vscode.inlineRun.clearDecoration';
 const inlineDecorationTypes=new Map<InlineDecorationKind,TextEditorDecorationType>();
-const inlineDecorationEntries=new Map<string,InlineDecorationEntry>();
+const inlineDecorationEntries=new Map<string,Map<string,InlineDecorationEntry>>();
+let sharedConsoleOutput='';
+let latestRunTarget:{fileName:string,entryId:string}|null=null;
+
+function findInlineDecorationEntry(fileName:string,entryId?:string){
+    let entries=inlineDecorationEntries.get(fileName);
+    if(entries==null)return null;
+    if(entryId!=null){
+        return entries.get(entryId)??null;
+    }
+    let first=entries.values().next();
+    return first.done?null:first.value;
+}
+const inlineCodeLensChanged=new vscode.EventEmitter<void>();
+let objectViewerPanel:WebviewPanel|null=null;
+let consoleOutputPanel:WebviewPanel|null=null;
+
+function escapeHtml(text:string){
+    return text.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+}
+
+function buildConsoleOutputHtml(text:string){
+    return `<!DOCTYPE html><html><head><meta charset="utf-8"><style>body{margin:0;padding:0;font-family:monospace;font-size:13px;} .toolbar{position:sticky;top:0;display:flex;justify-content:flex-end;padding:6px 8px;background:var(--vscode-editor-background);border-bottom:1px solid var(--vscode-panel-border,#8884);} button{cursor:pointer;padding:2px 10px;color:var(--vscode-button-foreground);background:var(--vscode-button-background);border:none;border-radius:2px;} button:hover{background:var(--vscode-button-hoverBackground);} #output{padding:8px;white-space:pre-wrap;word-break:break-all;}</style></head><body><div class="toolbar"><button id="clearBtn">清除输出</button></div><div id="output">${escapeHtml(text)}</div><script>const vscode=acquireVsCodeApi();document.getElementById('clearBtn').addEventListener('click',()=>vscode.postMessage({type:'clear'}));</script></body></html>`;
+}
+
+function openConsoleOutputWebview(text:string){
+    if(consoleOutputPanel==null){
+        let panel=vscode.window.createWebviewPanel('pxseedbridge4vscode-console-output','pxseed 控制台输出',
+            vscode.ViewColumn.Beside,{enableScripts:true,retainContextWhenHidden:true});
+        panel.onDidDispose(()=>{
+            if(consoleOutputPanel===panel)consoleOutputPanel=null;
+        });
+        panel.webview.onDidReceiveMessage((msg)=>{
+            if(msg?.type==='clear'){
+                clearSharedConsoleOutput().catch(()=>{});
+            }
+        });
+        consoleOutputPanel=panel;
+    }
+    consoleOutputPanel.webview.html=buildConsoleOutputHtml(text);
+    consoleOutputPanel.reveal(vscode.ViewColumn.Beside,true);
+}
+
+async function openObjectViewerWebview(viewerUrl:string){
+    if(objectViewerPanel==null){
+        let panel=vscode.window.createWebviewPanel('pxseedbridge4vscode-object-viewer','pxseed 对象查看器',
+            vscode.ViewColumn.Beside,{enableScripts:true,retainContextWhenHidden:true});
+        panel.onDidDispose(()=>{
+            if(objectViewerPanel===panel)objectViewerPanel=null;
+        });
+        objectViewerPanel=panel;
+    }
+    objectViewerPanel.webview.html=buildSimpleWebviewHtml(viewerUrl);
+    objectViewerPanel.reveal(vscode.ViewColumn.Beside,true);
+    return objectViewerPanel;
+}
+
+vscode.commands.registerCommand(viewObjectCommand, async (arg?:any)=>{
+    let viewerUrl=typeof arg==='string'?arg:arg?.viewerUrl;
+    if(typeof viewerUrl!=='string'||viewerUrl==='')return;
+    try{
+        await openObjectViewerWebview(viewerUrl);
+    }catch(err:any){
+        let msg=err?.message??String(err);
+        vscode.window.showErrorMessage('打开对象查看器失败: '+msg);
+    }
+});
+
+vscode.commands.registerCommand(viewConsoleOutputCommand, async (arg?:any)=>{
+    if(sharedConsoleOutput==='')return;
+    openConsoleOutputWebview(sharedConsoleOutput);
+});
+
+vscode.commands.registerCommand(clearDecorationCommand, async (arg?:any)=>{
+    let fileName:string|undefined=typeof arg==='string'?arg:arg?.fileName;
+    if(fileName==null){
+        fileName=vscode.window.activeTextEditor?.document.fileName;
+    }
+    if(fileName!=null){
+        await clearInlineDecorations({fileName,entryId:arg?.entryId});
+    }
+});
+
+vscode.languages.registerCodeLensProvider([{scheme:'file'},{scheme:'untitled'}],{
+    onDidChangeCodeLenses:inlineCodeLensChanged.event,
+    provideCodeLenses(document:TextDocument){
+        let entries=inlineDecorationEntries.get(document.fileName);
+        if(entries==null||entries.size===0)return [];
+        let lenses:any[]=[];
+        for(let entry of entries.values()){
+            let line=Math.min(Math.max(0,entry.startLine),Math.max(0,document.lineCount-1));
+            let range=new vscode.Range(line,0,line,0);
+            if(entry.kind!=='running'&&entry.viewObject!=null&&entry.viewObject.viewerUrl!==''){
+                lenses.push(new vscode.CodeLens(range,{
+                    title:'$(symbol-object) 查看完整对象',
+                    command:viewObjectCommand,
+                    arguments:[{viewerUrl:entry.viewObject.viewerUrl}]
+                }));
+            }
+            let isLatestRun=latestRunTarget!=null&&latestRunTarget.fileName===document.fileName&&latestRunTarget.entryId===entry.id;
+            if(isLatestRun&&sharedConsoleOutput!==''){
+                let lineCount=sharedConsoleOutput.split(/\r?\n/).length;
+                lenses.push(new vscode.CodeLens(range,{
+                    title:`$(output) 查看控制台输出 (${lineCount})`,
+                    command:viewConsoleOutputCommand
+                }));
+            }
+            if(entry.kind!=='running'){
+                lenses.push(new vscode.CodeLens(range,{
+                    title:'$(trash) 清除结果显示',
+                    command:clearDecorationCommand,
+                    arguments:[{fileName:document.fileName,entryId:entry.id}]
+                }));
+            }
+        }
+        return lenses;
+    }
+});
 
 function getInlineDecorationType(kind:InlineDecorationKind){
     let existing=inlineDecorationTypes.get(kind);
@@ -293,9 +428,31 @@ function buildInlineDecorationOption(editor:TextEditor,entry:InlineDecorationEnt
         startChar=endChar-1;
     }
     let range=new vscode.Range(startLine,startChar,endLine,endChar);
+    let hoverMessage:any=entry.text;
+    let hasViewObject=entry.viewObject!=null && entry.viewObject.viewerUrl!=='';
+    let isLatestRun=latestRunTarget!=null&&latestRunTarget.fileName===doc.fileName&&latestRunTarget.entryId===entry.id;
+    let hasConsoleOutput=isLatestRun&&sharedConsoleOutput!=='';
+    let showClear=entry.kind!=='running';
+    if(hasViewObject || hasConsoleOutput || showClear){
+        let md=new vscode.MarkdownString();
+        md.appendText(entry.text);
+        if(hasViewObject){
+            let arg=encodeURIComponent(JSON.stringify({viewerUrl:entry.viewObject!.viewerUrl}));
+            md.appendMarkdown(`\n\n[在对象查看器中查看完整对象](command:${viewObjectCommand}?${arg})`);
+        }
+        if(hasConsoleOutput){
+            md.appendMarkdown(`\n\n[查看控制台输出](command:${viewConsoleOutputCommand})`);
+        }
+        if(showClear){
+            let arg=encodeURIComponent(JSON.stringify({fileName:doc.fileName,entryId:entry.id}));
+            md.appendMarkdown(`\n\n[清除结果显示](command:${clearDecorationCommand}?${arg})`);
+        }
+        md.isTrusted={enabledCommands:[viewObjectCommand,viewConsoleOutputCommand,clearDecorationCommand]};
+        hoverMessage=md;
+    }
     return {
         range,
-        hoverMessage:entry.text,
+        hoverMessage,
         renderOptions:{
             after:{
                 contentText:entry.text,
@@ -308,12 +465,16 @@ function buildInlineDecorationOption(editor:TextEditor,entry:InlineDecorationEnt
 }
 
 function applyInlineDecorations(editor:TextEditor){
-    let entry=inlineDecorationEntries.get(editor.document.fileName);
+    let entries=inlineDecorationEntries.get(editor.document.fileName);
     for(let kind of ['running','output','error'] as InlineDecorationKind[]){
         let type=getInlineDecorationType(kind);
         let options:DecorationOptions[]=[];
-        if(entry!=null && entry.kind===kind){
-            options.push(buildInlineDecorationOption(editor,entry));
+        if(entries!=null){
+            for(let entry of entries.values()){
+                if(entry.kind===kind){
+                    options.push(buildInlineDecorationOption(editor,entry));
+                }
+            }
         }
         editor.setDecorations(type,options);
     }
@@ -329,36 +490,112 @@ function applyInlineDecorationsToFile(fileName:string){
 
 export interface InlineDecorationArgs{
     fileName:string,
+    entryId?:string,
     startLine:number,
     startCharacter?:number,
     endLine:number,
     text:string,
-    kind?:InlineDecorationKind
+    kind?:InlineDecorationKind,
+    latest?:boolean,
+    viewObject?:InlineViewObject,
+
+    consoleOutput?:string
 }
 
 export async function setInlineDecoration(args:InlineDecorationArgs){
     let kind=args.kind??'output';
-    inlineDecorationEntries.set(args.fileName,{
+    let entryId=args.entryId??`${args.startLine}:${args.startCharacter??0}:${args.endLine}`;
+    let entries=inlineDecorationEntries.get(args.fileName);
+    if(entries==null){
+        entries=new Map();
+        inlineDecorationEntries.set(args.fileName,entries);
+    }
+    entries.set(entryId,{
+        id:entryId,
         startLine:args.startLine,
         startCharacter:args.startCharacter??0,
         endLine:args.endLine,
         text:args.text,
-        kind
+        kind,
+        viewObject:args.viewObject
     });
+    if(args.latest===true){
+        latestRunTarget={fileName:args.fileName,entryId};
+    }
     applyInlineDecorationsToFile(args.fileName);
+    inlineCodeLensChanged.fire();
     return true;
 }
 
-export async function clearInlineDecorations(args?:{fileName?:string}){
+export async function setSharedConsoleOutput(consoleOutput:string){
+    sharedConsoleOutput=typeof consoleOutput==='string'?consoleOutput:'';
+    if(consoleOutputPanel!=null){
+        consoleOutputPanel.webview.html=buildConsoleOutputHtml(sharedConsoleOutput);
+    }
+    if(latestRunTarget!=null){
+        applyInlineDecorationsToFile(latestRunTarget.fileName);
+    }
+    inlineCodeLensChanged.fire();
+    return true;
+}
+
+export async function appendSharedConsoleOutput(text:string){
+    if(typeof text!=='string'||text==='')return true;
+    sharedConsoleOutput=sharedConsoleOutput===''?text:sharedConsoleOutput+'\n'+text;
+    if(sharedConsoleOutput.length>20000){
+        sharedConsoleOutput=sharedConsoleOutput.slice(-20000);
+    }
+    if(consoleOutputPanel!=null){
+        consoleOutputPanel.webview.html=buildConsoleOutputHtml(sharedConsoleOutput);
+    }
+    if(latestRunTarget!=null){
+        applyInlineDecorationsToFile(latestRunTarget.fileName);
+    }
+    inlineCodeLensChanged.fire();
+    return true;
+}
+
+export async function clearSharedConsoleOutput(){
+    sharedConsoleOutput='';
+    if(consoleOutputPanel!=null){
+        consoleOutputPanel.webview.html=buildConsoleOutputHtml('');
+    }
+    if(latestRunTarget!=null){
+        applyInlineDecorationsToFile(latestRunTarget.fileName);
+    }
+    inlineCodeLensChanged.fire();
+    return true;
+}
+
+export async function clearInlineDecorations(args?:{fileName?:string,entryId?:string}){
     if(args?.fileName!=undefined){
-        inlineDecorationEntries.delete(args.fileName);
+        if(args.entryId!=undefined){
+            let entries=inlineDecorationEntries.get(args.fileName);
+            if(entries!=null){
+                entries.delete(args.entryId);
+                if(entries.size===0){
+                    inlineDecorationEntries.delete(args.fileName);
+                }
+            }
+            if(latestRunTarget!=null&&latestRunTarget.fileName===args.fileName&&latestRunTarget.entryId===args.entryId){
+                latestRunTarget=null;
+            }
+        }else{
+            inlineDecorationEntries.delete(args.fileName);
+            if(latestRunTarget!=null&&latestRunTarget.fileName===args.fileName){
+                latestRunTarget=null;
+            }
+        }
         applyInlineDecorationsToFile(args.fileName);
     }else{
         inlineDecorationEntries.clear();
+        sharedConsoleOutput='';
+        latestRunTarget=null;
         for(let editor of vscode.window.visibleTextEditors){
             applyInlineDecorations(editor);
         }
     }
+    inlineCodeLensChanged.fire();
     return true;
 }
 
@@ -371,7 +608,9 @@ vscode.window.onDidChangeVisibleTextEditors((editors)=>{
 });
 
 vscode.workspace.onDidCloseTextDocument((doc)=>{
-    inlineDecorationEntries.delete(doc.fileName);
+    if(inlineDecorationEntries.delete(doc.fileName)){
+        inlineCodeLensChanged.fire();
+    }
 });
 
 interface EventWaiter{

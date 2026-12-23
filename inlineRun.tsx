@@ -13,20 +13,15 @@ import {
 } from 'partic2/CodeRunner/Inspector';
 import { RemoteRunCodeContext } from 'partic2/CodeRunner/RemoteCodeContext';
 import { Singleton } from 'partic2/CodeRunner/jsutils2';
-import { GenerateRandomString, requirejs } from 'partic2/jsutils1/base';
-import { path } from 'partic2/jsutils1/webutils';
-import { getPersistentRegistered, importRemoteModule, ServerHostWorker1Rpc, ServerHostWorker1RpcName } from 'partic2/pxprpcClient/registry';
+import { GenerateRandomString } from 'partic2/jsutils1/base';
+import { BuildUrlFromJsEntryModule, GetUrlQueryVariable2, path } from 'partic2/jsutils1/webutils';
+import { getPersistentRegistered, importRemoteModule, ServerHostRpcName, ServerHostWorker1Rpc, ServerHostWorker1RpcName } from 'partic2/pxprpcClient/registry';
 import { buildTjs } from 'partic2/tjshelper/tjsbuilder';
-import { vscodeExtensionRpc } from 'partic2/pxseedbridge4vscode/utils';
+import { getVscodeApi, resetVscodeConnection, VscodeApi, VscodeConnectionInitContext } from 'partic2/pxseedbridge4vscode/utils';
 
-const __name__ = requirejs.getLocalRequireModule(require);
+const SHARED_CONTEXT_ID = 'partic2/pxseedbridge4vscode/inlineRun';
 
-type VscodeApi = typeof import('partic2/pxseedbridge4vscode/vscodeapi');
 type WorkerSide = typeof import('partic2/pxseedbridge4vscode/workerSide');
-
-let vscodeapiFuture = new Singleton(async () => {
-    return await importRemoteModule(vscodeExtensionRpc, 'partic2/pxseedbridge4vscode/vscodeapi') as VscodeApi;
-});
 
 let workerSideFuture = new Singleton(async () => {
     return await importRemoteModule(ServerHostWorker1Rpc, 'partic2/pxseedbridge4vscode/workerSide') as WorkerSide;
@@ -35,15 +30,65 @@ let workerSideFuture = new Singleton(async () => {
 let codeContext: RemoteRunCodeContext | null = null;
 let inspector: RemoteCodeContextInspector | null = null;
 let eventLoopStarted = false;
-let running = false;
-let consoleOutputLines: string[] = [];
+let eventLoopToken = 0;
+let inlineRunEnabled = false;
+let inlineRunReady = false;
 let cachedSourceRoot: string | null = null;
+let currentVscodeapi: VscodeApi | null = null;
+
+interface ActiveInlineRun {
+    runId: string,
+    fileName: string,
+    entryId: string,
+    startLine: number,
+    startCharacter: number,
+    endLine: number,
+    vscodeapi: VscodeApi,
+    finished: boolean
+}
+
+let activeRuns = new Map<string, ActiveInlineRun>();
+let latestRunId: string | null = null;
+let lastRunVscodeapi: VscodeApi | null = null;
+let pendingConsoleLines: string[] = [];
+let sharedConsoleUpdateTimer: any = null;
+
+function stopActiveRun(st: ActiveInlineRun) {
+    st.finished = true;
+    if (activeRuns.get(st.runId) === st) {
+        activeRuns.delete(st.runId);
+    }
+}
+
+async function pushSharedConsoleOutput() {
+    if (pendingConsoleLines.length === 0) return;
+    let api = lastRunVscodeapi ?? currentVscodeapi;
+    if (api == null) return;
+    let text = pendingConsoleLines.splice(0).join('\n');
+    try {
+        await api.appendSharedConsoleOutput(text);
+    } catch (err) {
+        pendingConsoleLines.unshift(text);
+        throw err;
+    }
+}
+
+function scheduleSharedConsoleUpdate() {
+    if (sharedConsoleUpdateTimer != null) return;
+    sharedConsoleUpdateTimer = setTimeout(() => {
+        sharedConsoleUpdateTimer = null;
+        pushSharedConsoleOutput().catch((err) => {
+            console.warn('[pxseed inline run] shared console update failed:', err);
+        });
+    }, 100);
+}
 
 function onConsoleData(ev: CodeContextEvent<ConsoleDataEventData>) {
-    if (!running) return;
+    if (!inlineRunEnabled) return;
     let level = ev.data?.level ?? 'log';
     let message = ev.data?.message ?? '';
-    consoleOutputLines.push(`[${level}] ${message}`);
+    pendingConsoleLines.push(`[${level}] ${message}`);
+    scheduleSharedConsoleUpdate();
 }
 
 function truncateText(text: string, maxLength: number) {
@@ -57,7 +102,7 @@ function limitLines(text: string, maxLines: number) {
     return [...lines.slice(0, maxLines), `... (${lines.length - maxLines} more lines)`].join('\n');
 }
 
-function formatInlineValue(value: any, depth = 0, seen = new Set<any>()): string {
+function formatInlineValue(value: any, depth = 0, seen = new Set<any>(), maxDepth = 3, maxKeys = 20): string {
     if (value === undefined) return 'undefined';
     if (value === null) return 'null';
     if (typeof value === 'string') return JSON.stringify(value);
@@ -82,17 +127,25 @@ function formatInlineValue(value: any, depth = 0, seen = new Set<any>()): string
             ? value[magicPropertyName.objectConstructorName] : 'Error';
         return `${name}: ${value.message}`;
     }
-    if (depth >= 3) return Array.isArray(value) ? `[Array(${value.length})]` : '[Object]';
+    if (depth >= maxDepth) {
+        if (Array.isArray(value)) return `[Array(${value.length})]`;
+        let ctor = typeof value[magicPropertyName.objectConstructorName] === 'string'
+            && value[magicPropertyName.objectConstructorName] !== '' ? value[magicPropertyName.objectConstructorName] : 'Object';
+        return `[${ctor}]`;
+    }
     if (seen.has(value)) return '[Circular]';
     seen.add(value);
     try {
         if (Array.isArray(value)) {
-            let items = value.map((v) => formatInlineValue(v, depth + 1, seen));
+            let items = value.slice(0, maxKeys).map((v) => formatInlineValue(v, depth + 1, seen, maxDepth, maxKeys));
+            if (value.length > maxKeys) items.push(`... ${value.length - maxKeys} more`);
             return `[${items.join(', ')}]`;
         }
         let ctorName = value[magicPropertyName.objectConstructorName];
         let keys = Object.keys(value).filter((k) => !k.startsWith(magicPropertyName.serializingEscapeMark));
-        let body = keys.map((k) => `${k}: ${formatInlineValue(value[k], depth + 1, seen)}`).join(', ');
+        let shownKeys = keys.slice(0, maxKeys);
+        let body = shownKeys.map((k) => `${k}: ${formatInlineValue(value[k], depth + 1, seen, maxDepth, maxKeys)}`).join(', ');
+        if (keys.length > maxKeys) body += (body ? ', ' : '') + `... ${keys.length - maxKeys} more`;
         if (typeof ctorName === 'string' && ctorName !== '' && ctorName !== 'Object') {
             return `${ctorName} { ${body} }`;
         }
@@ -100,6 +153,37 @@ function formatInlineValue(value: any, depth = 0, seen = new Set<any>()): string
     } finally {
         seen.delete(value);
     }
+}
+
+function isComplexInlineValue(value: any, depth = 0): boolean {
+    if (value === null || value === undefined) return false;
+    if (typeof value !== 'object') return false;
+    if (value instanceof Date) return false;
+    if (value instanceof MiscObject) return false;
+    if (value instanceof UnidentifiedObject) return true;
+    if (value instanceof ArrayBuffer || ArrayBuffer.isView(value)) return true;
+    if (depth >= 2) return true;
+    if (Array.isArray(value)) {
+        if (value.length > 10) return true;
+        return value.some((v) => isComplexInlineValue(v, depth + 1));
+    }
+    let keys = Object.keys(value).filter((k) => !k.startsWith(magicPropertyName.serializingEscapeMark));
+    if (keys.length > 10) return true;
+    return keys.some((k) => isComplexInlineValue(value[k], depth + 1));
+}
+
+async function buildObjectViewerUrl(contextId: string, variableName: string) {
+    let key: string | null = null;
+    let clientInfo = await getPersistentRegistered(ServerHostRpcName);
+    if (clientInfo != null) {
+        key = GetUrlQueryVariable2(clientInfo.url, 'key');
+    }
+    let args = `__ctxId=${encodeURIComponent(contextId)}&__var=${encodeURIComponent(variableName)}`;
+    if (key != null) {
+        args += '&__pxprpcKey=' + encodeURIComponent(key);
+    }
+    let url = BuildUrlFromJsEntryModule('partic2/pxseedbridge4vscode/objectViewer', args);
+    return new URL(url, globalThis.window.location.toString()).toString();
 }
 
 function stripExportModifiers(code: string) {
@@ -122,17 +206,15 @@ async function getModuleName(filename: string) {
 }
 
 async function handleRunRequest() {
-    if (running) return;
     const ctx = codeContext;
     const insp = inspector;
     if (ctx == null || insp == null) {
         console.warn('[pxseed inline run] not connected to ServerHostWorker1.');
         return;
     }
-    running = true;
-    consoleOutputLines = [];
+    let activeRun: ActiveInlineRun | null = null;
     try {
-        let vscodeapi = await vscodeapiFuture.get();
+        let vscodeapi = currentVscodeapi ?? await getVscodeApi();
         await vscodeapi.saveAll();
         let editingFile = await vscodeapi.getEditingFile();
         if (editingFile == null) return;
@@ -189,6 +271,23 @@ async function handleRunRequest() {
             selectedCode.push(lines[endLine].substring(0, endChar));
         }
 
+        let entryId = `${blockStartLine}:${blockStartChar}:${blockEndLine}`;
+        let runId = GenerateRandomString();
+        let curRun: ActiveInlineRun = {
+            runId, fileName, entryId,
+            startLine: blockStartLine, startCharacter: blockStartChar, endLine: blockEndLine,
+            vscodeapi, finished: false
+        };
+        activeRun = curRun;
+        for (let t1 of Array.from(activeRuns.values())) {
+            if (t1.fileName === fileName && t1.entryId === entryId) {
+                stopActiveRun(t1);
+            }
+        }
+        activeRuns.set(runId, curRun);
+        latestRunId = runId;
+        lastRunVscodeapi = vscodeapi;
+
         //Collect and rewrite non-type imports in the whole file.
         let importDecl: string[] = [];
         let modName: string | null = null;
@@ -209,8 +308,9 @@ async function handleRunRequest() {
             if (importResult.err != null) {
                 let text = truncateText(limitLines(`Import error: ${importResult.err}`, 12), 2000);
                 await vscodeapi.setInlineDecoration({
-                    fileName, startLine: blockStartLine, startCharacter: blockStartChar,
-                    endLine: blockEndLine, text, kind: 'error'
+                    fileName, entryId, startLine: blockStartLine, startCharacter: blockStartChar,
+                    endLine: blockEndLine, text, kind: 'error',
+                    latest: latestRunId === curRun.runId
                 });
                 return;
             }
@@ -222,19 +322,22 @@ async function handleRunRequest() {
         let workerSide = await workerSideFuture.get();
         let compiledCode = await workerSide.transpileTypescript(concatCode, fileName);
         compiledCode = stripExportModifiers(compiledCode);
-
+        if (curRun.finished) return;
         await vscodeapi.setInlineDecoration({
-            fileName, startLine: blockStartLine, startCharacter: blockStartChar,
-            endLine: blockEndLine, text: 'Running...', kind: 'running'
+            fileName, entryId, startLine: blockStartLine, startCharacter: blockStartChar,
+            endLine: blockEndLine, text: 'Running...', kind: 'running',
+            latest: latestRunId === curRun.runId
         });
 
         let resultVariable = '__result_' + GenerateRandomString();
         let runResult = await ctx.runCode(compiledCode, resultVariable);
         //Give console.data events from the remote context a moment to arrive.
         await new Promise((resolve) => setTimeout(resolve, 50));
+        if (curRun.finished) return;
 
-        let outputLines = [...consoleOutputLines];
+        let outputLines: string[] = [];
         let kind: 'output' | 'error' = 'output';
+        let viewObject: { viewerUrl: string } | undefined = undefined;
         if (runResult.err != null) {
             kind = 'error';
             let errorDetail = runResult.err;
@@ -250,28 +353,43 @@ async function handleRunRequest() {
         } else {
             let resultValue: any;
             try {
-                resultValue = await inspectCodeContextVariable(insp, [resultVariable], { maxDepth: 1 });
+                resultValue = await inspectCodeContextVariable(insp, [resultVariable], { maxDepth: 2, maxKeyCount: 100 });
             } catch (e: any) {
                 resultValue = `[inspect failed: ${e.toString()}]`;
             }
             if (resultValue !== undefined || outputLines.length === 0) {
-                outputLines.push(`=> ${formatInlineValue(resultValue)}`);
+                if (isComplexInlineValue(resultValue)) {
+                    let summary = formatInlineValue(resultValue, 0, new Set<any>(), 2, 4);
+                    try {
+                        viewObject = { viewerUrl: await buildObjectViewerUrl(SHARED_CONTEXT_ID, resultVariable) };
+                    } catch (e) {
+                        console.warn('[pxseed inline run] failed to build object viewer url:', e);
+                    }
+                    outputLines.push(`=> ${summary}`);
+                } else {
+                    outputLines.push(`=> ${formatInlineValue(resultValue)}`);
+                }
             }
         }
 
         let text = truncateText(outputLines.join('\n'), 2000);
+        if (curRun.finished) return;
         await vscodeapi.setInlineDecoration({
-            fileName, startLine: blockStartLine, startCharacter: blockStartChar,
-            endLine: blockEndLine, text, kind
+            fileName, entryId, startLine: blockStartLine, startCharacter: blockStartChar,
+            endLine: blockEndLine, text, kind, viewObject,
+            latest: latestRunId === curRun.runId
         });
     } finally {
-        running = false;
+        if (activeRun != null) {
+            stopActiveRun(activeRun);
+        }
     }
 }
 
-async function vscodeEventLoop(vscodeapi: VscodeApi) {
-    while (true) {
+async function vscodeEventLoop(vscodeapi: VscodeApi, token: number) {
+    while (inlineRunEnabled && token === eventLoopToken) {
         let ev = await vscodeapi.waitEvent('keyboardShortcut');
+        if (!inlineRunEnabled || token !== eventLoopToken) return;
         if (ev == null) continue;
         let { type, data } = ev;
         if (type === 'keyboardShortcut') {
@@ -284,8 +402,17 @@ async function vscodeEventLoop(vscodeapi: VscodeApi) {
     }
 }
 
-export async function enableInlineRun() {
-    let vscodeapi = await vscodeapiFuture.get();
+export async function initInlineRun(ctx: VscodeConnectionInitContext) {
+    let vscodeapi = ctx.vscodeapi;
+    if (!ctx.reconnect && inlineRunReady && eventLoopStarted && currentVscodeapi === vscodeapi
+        && codeContext != null && inspector != null) {
+        return;
+    }
+    inlineRunEnabled = true;
+    inlineRunReady = false;
+    eventLoopToken++;
+    eventLoopStarted = false;
+    currentVscodeapi = vscodeapi;
     try {
         await vscodeapi.registerKeyboardShortcut('ctrl+enter');
         if (codeContext == null || inspector == null) {
@@ -293,22 +420,32 @@ export async function enableInlineRun() {
             if (rpc == null) {
                 throw new Error(`RPC client "${ServerHostWorker1RpcName}" not found.`);
             }
-            codeContext = new RemoteRunCodeContext(await rpc.ensureConnected());
+            let client1 = await rpc.ensureConnected();
+            let workerSide = await importRemoteModule(client1, 'partic2/pxseedbridge4vscode/workerSide') as WorkerSide;
+            let connector = await workerSide.getOrCreateSharedRunCodeContext(SHARED_CONTEXT_ID);
+            codeContext = new RemoteRunCodeContext(client1, connector);
             await codeContext.inited.get();
             inspector = await ensureJavascriptInspectorForCodeContextInstalled(codeContext);
             codeContext.event.addEventListener('console.data', onConsoleData as any);
         }
-        if (!eventLoopStarted) {
-            eventLoopStarted = true;
-            vscodeEventLoop(vscodeapi).catch((err) => {
+        eventLoopStarted = true;
+        let token = ++eventLoopToken;
+        vscodeEventLoop(vscodeapi, token).catch((err) => {
+            if (token === eventLoopToken) {
                 eventLoopStarted = false;
-                console.error('[pxseed inline run] event loop stopped:', err);
-            });
-        }
+                inlineRunReady = false;
+                currentVscodeapi = null;
+                resetVscodeConnection();
+            }
+            console.error('[pxseed inline run] event loop stopped:', err);
+        });
+        inlineRunReady = true;
         try {
             await vscodeapi.showInformationMessage('pxseed inline run enabled. Press Ctrl+Enter in an editor.');
         } catch (e) { }
     } catch (err: any) {
+        eventLoopStarted = false;
+        inlineRunReady = false;
         try {
             await vscodeapi.showErrorMessage('pxseed inline run enable failed: ' + (err?.message ?? String(err)));
         } catch (e) { }
@@ -316,9 +453,27 @@ export async function enableInlineRun() {
     }
 }
 
-export async function disableInlineRun() {
-    try {
-        let vscodeapi = await vscodeapiFuture.get();
-        await vscodeapi.clearInlineDecorations();
-    } catch (e) { }
+export function disableInlineRun() {
+    inlineRunEnabled = false;
+    inlineRunReady = false;
+    eventLoopToken++;
+    eventLoopStarted = false;
+    latestRunId = null;
+    lastRunVscodeapi = null;
+    pendingConsoleLines = [];
+    if (sharedConsoleUpdateTimer != null) {
+        clearTimeout(sharedConsoleUpdateTimer);
+        sharedConsoleUpdateTimer = null;
+    }
+    for (let st of Array.from(activeRuns.values())) {
+        stopActiveRun(st);
+    }
+    return (async () => {
+        try {
+            let vscodeapi = currentVscodeapi ?? await getVscodeApi();
+            await vscodeapi.clearInlineDecorations();
+        } catch (e) { }
+        currentVscodeapi = null;
+        resetVscodeConnection();
+    })();
 }

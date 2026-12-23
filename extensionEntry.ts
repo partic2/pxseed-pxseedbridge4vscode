@@ -2,7 +2,7 @@
 
 //To init environment
 import {__inited__ as nodeenvinited} from 'partic2/nodehelper/env'
-import { defaultFuncMap, RpcExtendServer1, RpcExtendServerCallable } from 'pxprpc/extend';
+import { RpcExtendServer1 } from 'pxprpc/extend';
 import { Server } from 'pxprpc/base';
 import type {} from 'partic2/tjshelper/txikijs'
 import { buildTjs } from 'partic2/tjshelper/tjsbuilder'

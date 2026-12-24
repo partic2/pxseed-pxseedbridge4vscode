@@ -91,21 +91,31 @@ function onConsoleData(ev: CodeContextEvent<ConsoleDataEventData>) {
     scheduleSharedConsoleUpdate();
 }
 
-function truncateText(text: string, maxLength: number) {
+function limitResultTextLength(text: string, maxLength: number) {
     if (text.length <= maxLength) return text;
-    return text.substring(0, maxLength) + '...';
+    return text.substring(0, maxLength) + `\n... (${text.length - maxLength} more characters)`;
 }
 
-function limitLines(text: string, maxLines: number) {
-    let lines = text.split(/\r?\n/);
-    if (lines.length <= maxLines) return text;
-    return [...lines.slice(0, maxLines), `... (${lines.length - maxLines} more lines)`].join('\n');
+function formatDisplayString(value: string) {
+    if (value.includes('\n') || value.includes('\r')) {
+        return '`' + value.replace(/`/g, '\\`') + '`';
+    }
+    return JSON.stringify(value);
+}
+
+function isShortCommentResult(value: any, formatted: string) {
+    if (formatted.includes('\n') || formatted.includes('\r')) return false;
+    if (typeof value === 'string') {
+        return value.length <= 120 && !/[\r\n]/.test(value);
+    }
+    return typeof value === 'number' || typeof value === 'bigint' || typeof value === 'boolean'
+        || value === null || value === undefined;
 }
 
 function formatInlineValue(value: any, depth = 0, seen = new Set<any>(), maxDepth = 3, maxKeys = 20): string {
     if (value === undefined) return 'undefined';
     if (value === null) return 'null';
-    if (typeof value === 'string') return JSON.stringify(value);
+    if (typeof value === 'string') return formatDisplayString(value);
     if (typeof value === 'number' || typeof value === 'boolean' || typeof value === 'bigint') return String(value);
     if (typeof value === 'function') return `[Function ${value.name || 'anonymous'}]`;
     if (typeof value === 'symbol') return value.toString();
@@ -306,7 +316,7 @@ async function handleRunRequest() {
         if (importDecl.length > 0) {
             let importResult = await ctx.runCode(importDecl.join('\n'), '');
             if (importResult.err != null) {
-                let text = truncateText(limitLines(`Import error: ${importResult.err}`, 12), 2000);
+                let text = limitResultTextLength(`Import error: ${importResult.err}`, 100000);
                 await vscodeapi.setInlineDecoration({
                     fileName, entryId, startLine: blockStartLine, startCharacter: blockStartChar,
                     endLine: blockEndLine, text, kind: 'error',
@@ -338,6 +348,7 @@ async function handleRunRequest() {
         let outputLines: string[] = [];
         let kind: 'output' | 'error' = 'output';
         let viewObject: { viewerUrl: string } | undefined = undefined;
+        let asComment = false;
         if (runResult.err != null) {
             kind = 'error';
             let errorDetail = runResult.err;
@@ -347,9 +358,11 @@ async function handleRunRequest() {
                     errorDetail = errVal.stack;
                 }
             } catch (e) { }
-            outputLines.push(limitLines(errorDetail, 12));
+            outputLines.push(errorDetail);
         } else if (runResult.stringResult != null) {
-            outputLines.push(`=> ${JSON.stringify(runResult.stringResult)}`);
+            let formattedResult = formatDisplayString(String(runResult.stringResult));
+            outputLines.push(`=> ${formattedResult}`);
+            asComment = isShortCommentResult(String(runResult.stringResult), formattedResult);
         } else {
             let resultValue: any;
             try {
@@ -367,16 +380,18 @@ async function handleRunRequest() {
                     }
                     outputLines.push(`=> ${summary}`);
                 } else {
-                    outputLines.push(`=> ${formatInlineValue(resultValue)}`);
+                    let formattedResult = formatInlineValue(resultValue);
+                    outputLines.push(`=> ${formattedResult}`);
+                    asComment = isShortCommentResult(resultValue, formattedResult);
                 }
             }
         }
 
-        let text = truncateText(outputLines.join('\n'), 2000);
+        let text = limitResultTextLength(outputLines.join('\n'), 100000);
         if (curRun.finished) return;
         await vscodeapi.setInlineDecoration({
             fileName, entryId, startLine: blockStartLine, startCharacter: blockStartChar,
-            endLine: blockEndLine, text, kind, viewObject,
+            endLine: blockEndLine, text, kind, viewObject, asComment,
             latest: latestRunId === curRun.runId
         });
     } finally {

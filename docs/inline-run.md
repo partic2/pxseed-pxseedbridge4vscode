@@ -2,11 +2,14 @@
 
 ## 功能概述
 
-在 VS Code 中通过 `Ctrl+Enter` 直接运行当前光标附近的 TypeScript/JavaScript 代码块，代码实际在 pxseed 的 `ServerHostWorker1` 中执行，执行结果以内联 TextDecorator 的方式显示在编辑器对应代码块的行尾。
+在 VS Code 中通过 `Ctrl+Enter` 直接运行当前光标附近的 TypeScript/JavaScript 代码块，代码实际在 pxseed 的 `ServerHostWorker1` 中执行。
 
-- 简单返回值（原始类型、小数组、浅层普通对象）直接内联显示。
-- 复杂对象（深层嵌套、大数组/大对象、远程未完全展开对象、TypedArray/ArrayBuffer 等）内联显示精简摘要，并提供点击入口：在 VS Code 侧边打开 Webview 面板（`pxseed 对象查看器`），使用与 Notebook 相同的 `ObjectViewer` 懒加载展开查看完整对象。
-- 运行过程中的 `console.log/warn/error` 会实时收集到「查看控制台输出」按钮面板中，抛出的异常和堆栈显示在装饰器中。
+- 短文本或数字等简单结果：直接在代码块末尾插入注释语句（如 ` // => 42`），作为普通文档文本可直接选中和复制；重复运行会替换旧注释，清除结果会移除注释。
+- 其他结果（长文本、多行文本、对象、错误与堆栈等）：自动在 VS Code 侧边打开「pxseed 运行结果」Webview 面板显示完整结果，文本可选中复制，面板顶部提供「复制结果」按钮。
+- 文本结果包含换行时，按模板字符串（反引号）形式输出实际换行文本，而不是输出 `\n` 转义。
+- 复杂对象（深层嵌套、大数组/大对象、远程未完全展开对象、TypedArray/ArrayBuffer 等）仍保留点击入口：在 VS Code 侧边打开 Webview 面板（`pxseed 对象查看器`），使用与 Notebook 相同的 `ObjectViewer` 懒加载展开查看完整对象。
+- 运行过程中的 `console.log/warn/error` 会实时收集到「查看控制台输出」按钮面板中。
+- 运行时仅在执行中的代码块上显示 `Running...` 装饰反馈，不再将结果以内联 TextDecorator 的形式展示。
 
 ## 使用方式
 
@@ -20,7 +23,7 @@
 3. 在 VS Code 的 TS/JS 编辑器中将光标放到代码块内（或选中一段代码），按 `Ctrl+Enter`。
    - 无选区时会按空行自动扩展出光标所在的代码块。
    - 自动收集当前文件中的相对路径 import 并在执行前解析。
-4. 如果返回复杂对象，代码块上方会出现可点击的 CodeLens：**查看完整对象**；同时装饰器悬停提示中也带有命令链接。
+4. 如果返回复杂对象，代码块上方会出现可点击的 CodeLens：**查看完整对象**。
    - 点击后在 VS Code 编辑器侧边打开/复用 `pxseed 对象查看器` Webview 面板。
    - 说明：VS Code Webview 面板不支持操作系统级 `alwaysOnTop`；如后续确实需要置顶悬浮，可再扩展 `electron4pxseed` 入口（其 `openElectron4PxseedWebview` 已支持传入 `alwaysOnTop` 等窗口选项）。
 
@@ -46,12 +49,14 @@ VS Code 按下 Ctrl+Enter
      -> workerSide.transpileTypescript 转译 TS
      -> RemoteRunCodeContext.runCode（ServerHostWorker1）
      -> 收集 console.data 事件 + inspectCodeContextVariable 检查返回值
-     -> 简单对象：直接格式化
+     -> 短文本/数字：格式化后作为短结果
      -> 复杂对象：生成精简摘要 + objectViewer URL
-     -> vscodeapi.setInlineDecoration 设置 TextDecorator
+     -> vscodeapi.setInlineDecoration 分发显示
+        -> asComment：在代码块末尾插入 // => 结果 注释
+        -> 其他非运行结果：自动打开「pxseed 运行结果」Webview 显示完整文本
 
 点击查看复杂对象
-  -> CodeLens / hover 命令链接
+  -> CodeLens
   -> vscodeapi 注册的 pxseedbridge4vscode.inlineRun.viewObject 命令
   -> 打开/复用 VS Code Webview 面板（iframe 加载 objectViewer 页面 URL）
   -> objectViewer.tsx 加载并复用共享 RunCodeContext 懒加载展开对象
@@ -72,24 +77,27 @@ VS Code 按下 Ctrl+Enter
 
 `vscodeapi.ts` 中新增：
 
-- `setInlineDecoration(args)`：按文件与 `entryId` 保存装饰记录（同时支持 `kind: 'running' | 'output' | 'error'`)，设置执行代码块背景高亮并在行尾 after 附件显示文本；可通过 `latest` 标记最后运行的代码块。
+- `setInlineDecoration(args)`：按文件与 `entryId` 保存结果记录（支持 `kind: 'running' | 'output' | 'error'`、`asComment` 标记），并通过 `latest` 标记最后运行的代码块。
+- 短结果注释：当 `kind === 'output' && asComment === true` 时，使用 `vscode.WorkspaceEdit` 在代码块末行末尾追加 ` // => 结果` 注释；通过 `resultCommentRecords` 记录旧注释后缀，重复运行时替换旧注释，跨行移动时也能按后缀定位并清理。
+- 结果 Webview：非短结果（`kind !== 'running' && !asComment`）自动打开或更新「pxseed 运行结果」Webview（`preserveFocus: true`，不打断当前编辑），面板以 `<pre>` 保留换行显示完整结果，并提供「复制结果」按钮通过 `postMessage` 写剪贴板。
+- 文本换行显示：`inlineRun.tsx` 的 `formatDisplayString` 在字符串含 `\r`/`\n` 时输出为反引号包裹的实际换行文本（如 `` `a\nb` `` 的实际多行形式），而不是 `JSON.stringify` 产生的 `\n` 转义序列。
 - `appendSharedConsoleOutput(text)` / `setSharedConsoleOutput(text)`：维护所有代码块共用的控制台输出文本，并刷新查看面板与 CodeLens。
 - `clearSharedConsoleOutput()`：清空共享控制台输出并刷新面板与 CodeLens；控制台输出面板顶部提供「清除输出」按钮触发该操作。
-- `clearInlineDecorations(args?)`：清理装饰。
-- 装饰类型按 `kind` 复用 `createTextEditorDecorationType`，避免频繁创建。
-- 装饰范围覆盖执行代码块，after 内容锚定到最后一行行尾。
+- `clearInlineDecorations(args?)`：清理结果记录、移除对应注释，并在需要时关闭当前结果 Webview。
+- 结果查看/复制命令：`pxseedbridge4vscode.inlineRun.viewResult` 打开对应结果 Webview；`pxseedbridge4vscode.inlineRun.copyResult` 通过 `vscode.env.clipboard.writeText` 复制完整结果，对应非注释结果的 CodeLens。
+- 装饰仅用于 `running` 状态：`applyInlineDecorations` 只渲染 `running` 条目的 `Running...` 行尾提示，`output`/`error` 不再渲染 TextDecorator 行尾内容。
 - 同一文件支持保留多个代码块的结果：按 `entryId`（代码块起止位置）区分条目，重复运行同一代码块会更新该条目的结果，运行其他代码块不会清除旧代码块的结果。
 - 支持多个代码块并发运行：每次运行生成独立 `runId` 与活动运行状态，不再有全局单任务锁。重复运行同一代码块会取消旧活动运行，避免旧结果覆盖新结果。
-- 控制台输出为所有代码块共用的统一缓冲区，不再按代码块分开存储；运行任意代码块只会追加到共享输出，不会切换为某个代码块专属日志。只有最后运行的代码块显示「查看控制台输出」CodeLens 及悬停链接，点击后查看共享控制台输出。
-- 每个结果显示都提供「清除结果显示」按钮：代码块上方 CodeLens（`$(trash) 清除结果显示`）以及装饰器悬停命令链接，点击后仅清除该块对应的装饰与 CodeLens；禁用功能时清除全部结果。
-- `console.*` 输出不再拼接到编辑器内结果文本，而是写入上述共享控制台输出，并在最后运行的代码块上方提供「`$(output) 查看控制台输出 (行数)`」CodeLens 及悬停链接，点击后在侧边 Webview 面板中查看完整共享输出。运行过程中会以 100ms 节流实时刷新共享控制台输出，因此无需等待运行结束即可点击查看；若控制台输出面板已打开，新输出也会实时刷新到面板中。
+- 控制台输出为所有代码块共用的统一缓冲区，不再按代码块分开存储；运行任意代码块只会追加到共享输出，不会切换为某个代码块专属日志。只有最后运行的代码块显示「查看控制台输出」CodeLens，点击后查看共享控制台输出。
+- 每个结果显示都提供「清除结果显示」CodeLens（`$(trash) 清除结果显示`），点击后清除该块对应的注释/记录与 CodeLens；禁用功能时清除全部结果与注释。
+- `console.*` 输出不再拼接到编辑器内结果文本，而是写入上述共享控制台输出，并在最后运行的代码块上方提供「`$(output) 查看控制台输出 (行数)`」CodeLens，点击后在侧边 Webview 面板中查看完整共享输出。运行过程中会以 100ms 节流实时刷新共享控制台输出，因此无需等待运行结束即可点击查看；若控制台输出面板已打开，新输出也会实时刷新到面板中。
 
 ### 3. 复杂对象点击入口
 
-VS Code 的装饰附件本身不支持直接绑定 `command`，因此采用两种点击入口：
+结果装饰已移除悬停链接，点击入口统一使用代码块上方的 CodeLens：
 
-1. **CodeLens**：`vscode.languages.registerCodeLensProvider` 针对有 `viewObject` 的装饰记录返回可点击 CodeLens，标题为「查看完整对象」。
-2. **Hover 链接**：装饰的 `hoverMessage` 使用 `MarkdownString`，并设置 `isTrusted.enabledCommands`，提供「在对象查看器中查看完整对象」的命令链接。
+1. **查看完整对象**：`vscode.languages.registerCodeLensProvider` 针对有 `viewObject` 的结果记录返回可点击 CodeLens。
+2. **查看完整结果 / 复制结果**：针对非短注释结果提供，分别打开结果 Webview 与写入剪贴板。
 
 命令处理函数 `pxseedbridge4vscode.inlineRun.viewObject` 位于 `vscodeapi.ts`，收到 viewerUrl 后：
 
@@ -142,7 +150,8 @@ VS Code 的装饰附件本身不支持直接绑定 `command`，因此采用两�
   - 数组长度 > 10、对象键数 > 10、嵌套超过 2 层、`UnidentifiedObject`、`ArrayBuffer`/TypedArray 视为复杂。
 - 复杂对象内联摘要：`maxDepth: 2, maxKeys: 4`，超出部分显示 `... N more`。
 - 简单对象内联格式：`maxDepth: 3, maxKeys: 20`。
-- 装饰文本最大长度：2000 字符；错误堆栈最多显示 12 行。
+- 短结果注释条件：`kind === 'output'`、格式化文本不含换行，且结果类型为字符串（长度 ≤ 120）/数字/bigint/boolean/null/undefined；满足时插入 ` // => 结果` 注释，否则打开结果 Webview。
+- 完整结果：最长 100000 字符；错误堆栈不再截断，完整显示在结果 Webview 中。
 
 ## 涉及文件
 

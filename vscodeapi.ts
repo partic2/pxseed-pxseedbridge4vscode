@@ -5,7 +5,7 @@ import { ArrayWrap2, future, Task } from "partic2/jsutils1/base";
 import {mkdir, readFile, realpath, writeFile} from 'fs/promises'
 import {homedir} from 'os'
 import {dirname} from 'path'
-import type { DecorationOptions, DecorationRenderOptions, TextDocument, TextEditor, TextEditorDecorationType, ViewColumn, WebviewOptions, WebviewPanel, WebviewPanelOptions } from "vscode";
+import type { DecorationOptions, DecorationRenderOptions, TextDocument, TextEditor, TextEditorDecorationType, Uri, ViewColumn, WebviewOptions, WebviewPanel, WebviewPanelOptions } from "vscode";
 import { RpcSerializeMagicMark } from "partic2/pxprpcClient/registry";
 
 import {onCustomCommand, vscode} from 'partic2/pxseedbridge4vscode/extensionEntry';
@@ -259,6 +259,7 @@ interface InlineViewObject{
 }
 
 interface InlineDecorationEntry{
+    fileName:string,
     startLine:number,
     startCharacter:number,
     endLine:number,
@@ -266,16 +267,151 @@ interface InlineDecorationEntry{
     id:string,
     kind:InlineDecorationKind,
     viewObject?:InlineViewObject,
-    consoleOutput?:string
+    inComment?:boolean
 }
 
 const viewObjectCommand='pxseedbridge4vscode.inlineRun.viewObject';
 const viewConsoleOutputCommand='pxseedbridge4vscode.inlineRun.viewConsoleOutput';
+const viewResultCommand='pxseedbridge4vscode.inlineRun.viewResult';
+const copyResultCommand='pxseedbridge4vscode.inlineRun.copyResult';
 const clearDecorationCommand='pxseedbridge4vscode.inlineRun.clearDecoration';
 const inlineDecorationTypes=new Map<InlineDecorationKind,TextEditorDecorationType>();
 const inlineDecorationEntries=new Map<string,Map<string,InlineDecorationEntry>>();
 let sharedConsoleOutput='';
 let latestRunTarget:{fileName:string,entryId:string}|null=null;
+
+interface ResultCommentRecord{
+    text:string,
+    line:number
+}
+const resultCommentRecords=new Map<string,ResultCommentRecord>();
+let documentEditQueue:Promise<any>=Promise.resolve();
+let resultOutputPanel:WebviewPanel|null=null;
+let resultOutputEntryKey:string|null=null;
+let resultOutputText='';
+
+function getEntryKey(fileName:string,entryId:string){
+    return fileName+'\n'+entryId;
+}
+
+function enqueueDocumentEdit<T>(fn:()=>Promise<T>):Promise<T>{
+    let next=documentEditQueue.then(fn,fn);
+    documentEditQueue=next.then(()=>{},()=>{});
+    return next;
+}
+
+async function getDocumentForEdit(fileName:string){
+    let doc=vscode.workspace.textDocuments.find(d=>d.fileName===fileName);
+    if(doc!=null)return doc;
+    try{
+        return await vscode.workspace.openTextDocument(vscode.Uri.file(fileName));
+    }catch(e){
+        return null;
+    }
+}
+
+function findCommentLine(doc:TextDocument,suffix:string,hintLine:number){
+    let lastLine=Math.max(0,doc.lineCount-1);
+    let line=Math.min(Math.max(0,hintLine),lastLine);
+    if(doc.lineAt(line).text.endsWith(suffix))return line;
+    for(let t=0;t<doc.lineCount;t++){
+        if(doc.lineAt(t).text.endsWith(suffix))return t;
+    }
+    return -1;
+}
+
+function applyResultComment(fileName:string,entryId:string,endLine:number,commentBody:string){
+    let key=getEntryKey(fileName,entryId);
+    return enqueueDocumentEdit(async ()=>{
+        let doc=await getDocumentForEdit(fileName);
+        if(doc==null)return;
+        let old=resultCommentRecords.get(key);
+        let oldLine=old?findCommentLine(doc,old.text,old.line):-1;
+        let targetLine=Math.min(Math.max(0,endLine),Math.max(0,doc.lineCount-1));
+        let edit=new vscode.WorkspaceEdit();
+        let uri=doc.uri;
+        if(oldLine>=0 && oldLine===targetLine){
+            let targetText=doc.lineAt(targetLine).text;
+            let oldStart=targetText.length-old!.text.length;
+            let baseText=targetText.substring(0,oldStart);
+            let sep=baseText.length>0 && !/\s$/.test(baseText)?' ':'';
+            let suffix=sep+commentBody;
+            edit.replace(uri,new vscode.Range(targetLine,oldStart,targetLine,targetText.length),suffix);
+            resultCommentRecords.set(key,{text:suffix,line:targetLine});
+        }else{
+            if(oldLine>=0){
+                let oldText=doc.lineAt(oldLine).text;
+                let oldStart=oldText.length-old!.text.length;
+                edit.delete(uri,new vscode.Range(oldLine,oldStart,oldLine,oldText.length));
+            }
+            let targetText=doc.lineAt(targetLine).text;
+            let sep=targetText.length>0 && !/\s$/.test(targetText)?' ':'';
+            let suffix=sep+commentBody;
+            edit.insert(uri,new vscode.Position(targetLine,targetText.length),suffix);
+            resultCommentRecords.set(key,{text:suffix,line:targetLine});
+        }
+        await vscode.workspace.applyEdit(edit);
+    });
+}
+
+function removeResultComment(fileName:string,entryId:string){
+    let key=getEntryKey(fileName,entryId);
+    return enqueueDocumentEdit(async ()=>{
+        let old=resultCommentRecords.get(key);
+        if(old==null)return;
+        resultCommentRecords.delete(key);
+        let doc=await getDocumentForEdit(fileName);
+        if(doc==null)return;
+        let oldLine=findCommentLine(doc,old.text,old.line);
+        if(oldLine<0)return;
+        let lineText=doc.lineAt(oldLine).text;
+        let oldStart=lineText.length-old.text.length;
+        let edit=new vscode.WorkspaceEdit();
+        edit.delete(doc.uri,new vscode.Range(oldLine,oldStart,oldLine,lineText.length));
+        await vscode.workspace.applyEdit(edit);
+    });
+}
+
+function buildResultHtml(text:string){
+    return `<!DOCTYPE html><html><head><meta charset="utf-8"><style>body{margin:0;padding:0;font-family:monospace;font-size:13px;} .toolbar{position:sticky;top:0;display:flex;justify-content:flex-end;padding:6px 8px;background:var(--vscode-editor-background);border-bottom:1px solid var(--vscode-panel-border,#8884);} button{cursor:pointer;padding:2px 10px;color:var(--vscode-button-foreground);background:var(--vscode-button-background);border:none;border-radius:2px;} button:hover{background:var(--vscode-button-hoverBackground);} #result{margin:0;padding:8px;white-space:pre-wrap;word-break:break-word;font-family:inherit;}</style></head><body><div class="toolbar"><button id="copyBtn">复制结果</button></div><pre id="result">${escapeHtml(text)}</pre><script>const vscode=acquireVsCodeApi();document.getElementById('copyBtn').addEventListener('click',()=>vscode.postMessage({type:'copy'}));</script></body></html>`;
+}
+
+function openResultWebview(entry:InlineDecorationEntry,preserveFocus:boolean){
+    resultOutputText=entry.text;
+    resultOutputEntryKey=getEntryKey(entry.fileName,entry.id);
+    if(resultOutputPanel==null){
+        let panel=vscode.window.createWebviewPanel('pxseedbridge4vscode-result-output','pxseed 运行结果',
+            vscode.ViewColumn.Beside,{enableScripts:true,retainContextWhenHidden:true});
+        panel.onDidDispose(()=>{
+            if(resultOutputPanel===panel){
+                resultOutputPanel=null;
+                resultOutputEntryKey=null;
+            }
+        });
+        panel.webview.onDidReceiveMessage((msg)=>{
+            if(msg?.type==='copy'){
+                Promise.resolve(vscode.env.clipboard.writeText(resultOutputText)).catch(()=>{});
+            }
+        });
+        resultOutputPanel=panel;
+    }
+    resultOutputPanel.title='pxseed 运行结果';
+    resultOutputPanel.webview.html=buildResultHtml(entry.text);
+    resultOutputPanel.reveal(vscode.ViewColumn.Beside,preserveFocus);
+}
+
+function closeResultWebview(fileName?:string,entryId?:string){
+    if(resultOutputPanel==null||resultOutputEntryKey==null)return;
+    if(fileName==null||entryId==null){
+        if(fileName==null||resultOutputEntryKey.startsWith(fileName+'\n')){
+            resultOutputPanel.dispose();
+        }
+        return;
+    }
+    if(resultOutputEntryKey===getEntryKey(fileName,entryId)){
+        resultOutputPanel.dispose();
+    }
+}
 
 function findInlineDecorationEntry(fileName:string,entryId?:string){
     let entries=inlineDecorationEntries.get(fileName);
@@ -346,6 +482,32 @@ vscode.commands.registerCommand(viewConsoleOutputCommand, async (arg?:any)=>{
     openConsoleOutputWebview(sharedConsoleOutput);
 });
 
+vscode.commands.registerCommand(viewResultCommand, async (arg?:any)=>{
+    let fileName:string|undefined=typeof arg==='string'?arg:arg?.fileName;
+    let entryId:string|undefined=arg?.entryId;
+    if(fileName==null)return;
+    let entry=findInlineDecorationEntry(fileName,entryId);
+    if(entry==null)return;
+    try{
+        openResultWebview(entry,false);
+    }catch(err:any){
+        vscode.window.showErrorMessage('打开结果窗口失败: '+(err?.message??String(err)));
+    }
+});
+
+vscode.commands.registerCommand(copyResultCommand, async (arg?:any)=>{
+    let fileName:string|undefined=typeof arg==='string'?arg:arg?.fileName;
+    let entryId:string|undefined=arg?.entryId;
+    if(fileName==null)return;
+    let entry=findInlineDecorationEntry(fileName,entryId);
+    if(entry==null)return;
+    try{
+        await vscode.env.clipboard.writeText(entry.text);
+    }catch(err:any){
+        vscode.window.showErrorMessage('复制结果失败: '+(err?.message??String(err)));
+    }
+});
+
 vscode.commands.registerCommand(clearDecorationCommand, async (arg?:any)=>{
     let fileName:string|undefined=typeof arg==='string'?arg:arg?.fileName;
     if(fileName==null){
@@ -381,6 +543,18 @@ vscode.languages.registerCodeLensProvider([{scheme:'file'},{scheme:'untitled'}],
                 }));
             }
             if(entry.kind!=='running'){
+                if(!entry.inComment){
+                    lenses.push(new vscode.CodeLens(range,{
+                        title:'$(go-to-file) 查看完整结果',
+                        command:viewResultCommand,
+                        arguments:[{fileName:document.fileName,entryId:entry.id}]
+                    }));
+                    lenses.push(new vscode.CodeLens(range,{
+                        title:'$(copy) 复制结果',
+                        command:copyResultCommand,
+                        arguments:[{fileName:document.fileName,entryId:entry.id}]
+                    }));
+                }
                 lenses.push(new vscode.CodeLens(range,{
                     title:'$(trash) 清除结果显示',
                     command:clearDecorationCommand,
@@ -428,31 +602,8 @@ function buildInlineDecorationOption(editor:TextEditor,entry:InlineDecorationEnt
         startChar=endChar-1;
     }
     let range=new vscode.Range(startLine,startChar,endLine,endChar);
-    let hoverMessage:any=entry.text;
-    let hasViewObject=entry.viewObject!=null && entry.viewObject.viewerUrl!=='';
-    let isLatestRun=latestRunTarget!=null&&latestRunTarget.fileName===doc.fileName&&latestRunTarget.entryId===entry.id;
-    let hasConsoleOutput=isLatestRun&&sharedConsoleOutput!=='';
-    let showClear=entry.kind!=='running';
-    if(hasViewObject || hasConsoleOutput || showClear){
-        let md=new vscode.MarkdownString();
-        md.appendText(entry.text);
-        if(hasViewObject){
-            let arg=encodeURIComponent(JSON.stringify({viewerUrl:entry.viewObject!.viewerUrl}));
-            md.appendMarkdown(`\n\n[在对象查看器中查看完整对象](command:${viewObjectCommand}?${arg})`);
-        }
-        if(hasConsoleOutput){
-            md.appendMarkdown(`\n\n[查看控制台输出](command:${viewConsoleOutputCommand})`);
-        }
-        if(showClear){
-            let arg=encodeURIComponent(JSON.stringify({fileName:doc.fileName,entryId:entry.id}));
-            md.appendMarkdown(`\n\n[清除结果显示](command:${clearDecorationCommand}?${arg})`);
-        }
-        md.isTrusted={enabledCommands:[viewObjectCommand,viewConsoleOutputCommand,clearDecorationCommand]};
-        hoverMessage=md;
-    }
     return {
         range,
-        hoverMessage,
         renderOptions:{
             after:{
                 contentText:entry.text,
@@ -469,7 +620,7 @@ function applyInlineDecorations(editor:TextEditor){
     for(let kind of ['running','output','error'] as InlineDecorationKind[]){
         let type=getInlineDecorationType(kind);
         let options:DecorationOptions[]=[];
-        if(entries!=null){
+        if(entries!=null && kind==='running'){
             for(let entry of entries.values()){
                 if(entry.kind===kind){
                     options.push(buildInlineDecorationOption(editor,entry));
@@ -498,8 +649,7 @@ export interface InlineDecorationArgs{
     kind?:InlineDecorationKind,
     latest?:boolean,
     viewObject?:InlineViewObject,
-
-    consoleOutput?:string
+    asComment?:boolean
 }
 
 export async function setInlineDecoration(args:InlineDecorationArgs){
@@ -510,20 +660,40 @@ export async function setInlineDecoration(args:InlineDecorationArgs){
         entries=new Map();
         inlineDecorationEntries.set(args.fileName,entries);
     }
+    let inComment=kind==='output'&&args.asComment===true;
     entries.set(entryId,{
         id:entryId,
+        fileName:args.fileName,
         startLine:args.startLine,
         startCharacter:args.startCharacter??0,
         endLine:args.endLine,
         text:args.text,
         kind,
-        viewObject:args.viewObject
+        viewObject:args.viewObject,
+        inComment
     });
+    let entry=entries.get(entryId)!;
     if(args.latest===true){
         latestRunTarget={fileName:args.fileName,entryId};
     }
     applyInlineDecorationsToFile(args.fileName);
     inlineCodeLensChanged.fire();
+    if(inComment){
+        //Short scalar result is inserted as a document comment so it can be selected and copied.
+        await applyResultComment(args.fileName,entryId,args.endLine,`// ${entry.text}`).catch((err)=>{
+            console.warn('[pxseed inline run] insert result comment failed:',err);
+        });
+    }else if(kind!=='running'){
+        await removeResultComment(args.fileName,entryId).catch((err)=>{
+            console.warn('[pxseed inline run] remove result comment failed:',err);
+        });
+        //Non-short result opens in the result webview automatically.
+        try{
+            openResultWebview(entry,true);
+        }catch(err){
+            console.warn('[pxseed inline run] open result webview failed:',err);
+        }
+    }
     return true;
 }
 
@@ -577,18 +747,35 @@ export async function clearInlineDecorations(args?:{fileName?:string,entryId?:st
                     inlineDecorationEntries.delete(args.fileName);
                 }
             }
+            await removeResultComment(args.fileName,args.entryId).catch(()=>{});
+            closeResultWebview(args.fileName,args.entryId);
             if(latestRunTarget!=null&&latestRunTarget.fileName===args.fileName&&latestRunTarget.entryId===args.entryId){
                 latestRunTarget=null;
             }
         }else{
+            let entries=inlineDecorationEntries.get(args.fileName);
+            let entryIds:Array<string>=[];
+            if(entries!=null){
+                entryIds=Array.from(entries.keys());
+            }
+            await Promise.all(entryIds.map(entryId=>removeResultComment(args.fileName!,entryId).catch(()=>{})));
             inlineDecorationEntries.delete(args.fileName);
+            closeResultWebview(args.fileName);
             if(latestRunTarget!=null&&latestRunTarget.fileName===args.fileName){
                 latestRunTarget=null;
             }
         }
         applyInlineDecorationsToFile(args.fileName);
     }else{
+        let removals:Array<Promise<any>>=[];
+        for(let [fileName,entries] of inlineDecorationEntries){
+            for(let entryId of entries.keys()){
+                removals.push(removeResultComment(fileName,entryId).catch(()=>{}));
+            }
+        }
+        await Promise.all(removals);
         inlineDecorationEntries.clear();
+        closeResultWebview();
         sharedConsoleOutput='';
         latestRunTarget=null;
         for(let editor of vscode.window.visibleTextEditors){
